@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KI-Stadt</title>
+<style>
+body{margin:0;overflow:hidden;font:13px system-ui,sans-serif;background:#000;color:#f4efe2}
+canvas{display:block;touch-action:none}
+.p{position:fixed;background:#1e2a26e8;padding:8px;border-radius:6px}
+#top{top:6px;left:6px;right:6px;display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+button,input,select{font:inherit;background:#f2c14e;color:#1e2a26;border:0;border-radius:4px;padding:5px 8px}
+input,select{background:#f4efe2}
+#info{right:6px;bottom:6px;width:min(330px,60vw);max-height:40vh;overflow:auto;white-space:pre-wrap}
+#pad{left:6px;bottom:6px;display:grid;grid-template-columns:repeat(3,42px);gap:4px;background:none}
+#pad button{height:42px;user-select:none;-webkit-user-select:none;touch-action:none}
+#chat{right:6px;top:96px;bottom:44vh;width:min(330px,60vw);overflow:auto;overflow-wrap:anywhere}
+#chat div{margin-bottom:8px}#chat small{opacity:.6}
+</style></head><body>
+<div class="p" id="top">
+<button id="run">Start</button>
+<select id="speed"><option value="1">1× Echtzeit</option><option value="10">10×</option><option value="60">60×</option></select>
+<select id="mode"><option value="fly">Fliegen</option><option value="walk">Begehen</option><option value="map">Karte</option></select>
+<select id="sel"></select>
+<input id="url" value="http://127.0.0.1:8080/v1/chat/completions" size="14" title="Lokaler KI-Server">
+<label>Denkpause <input id="gap" type="number" value="5" min="1" style="width:48px">s</label>
+<button id="save">Speichern</button><button id="load">Laden</button><input id="file" type="file" accept=".json" hidden>
+<button id="chatBtn">Chat</button><b id="stat"></b></div>
+<div class="p" id="chat"></div>
+<div class="p" id="info"></div>
+<div class="p" id="pad"><button data-k="KeyQ">⤓</button><button data-k="KeyW">▲</button><button data-k="Space">⤒</button><button data-k="KeyA">◀</button><button data-k="KeyS">▼</button><button data-k="KeyD">▶</button></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),R=Math.round,H=3600;
+const NAMES="Ada Ben Cleo Dario Ella Finn Gwen Hugo Ida Jon Kira Lio Mara Nils Oda Pax Quin Rosa Sami Tess Uli Vera Wim Xena Yara Zeno Arne Bia Emil Juna".split(" ");
+const PRICE={wasser:1,essen:5,material:15};
+let S,running=false,busy=0,errors=0,meshes=[],dirty=true,lastError="";
+
+function fresh(){
+  const s={t:0,kasse:5e6,wasser:1000,essen:360,blocks:{},dead:[],log:[],chat:[],agents:[]};
+  for(const x of[-5,5])for(const z of[-5,5])for(let y=0;y<4;y++)s.blocks[[x,y,z]]=1;
+  for(let x=-5;x<=5;x++)for(let z=-5;z<=5;z++)s.blocks[[x,4,z]]=2;
+  NAMES.forEach((n,i)=>s.agents.push({n,x:(i%6)*1.5-4,y:0,z:((i/6)|0)*1.5-3,vy:0,yaw:0,alive:true,drink:0,eat:0,konto:0,wasser:0,essen:0,material:0,mem:[],inbox:[],res:[],q:[],last:-1e9,photoAt:-1e9,thought:""}));
+  return s;
+}
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x9fc9e8);scene.fog=new THREE.Fog(0x9fc9e8,80,260);
+const cam=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,.1,600),eye=new THREE.PerspectiveCamera(80,4/3,.1,200);
+const ren=new THREE.WebGLRenderer({antialias:true});ren.setSize(innerWidth,innerHeight);document.body.appendChild(ren.domElement);
+onresize=()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();ren.setSize(innerWidth,innerHeight)};
+scene.add(new THREE.HemisphereLight(0xffffff,0x556644,.8));
+const sun=new THREE.DirectionalLight(0xfff0d0,.6);sun.position.set(30,60,20);scene.add(sun);
+const mat=c=>new THREE.MeshLambertMaterial({color:c});
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(400,400),mat(0x7ea35a));ground.rotation.x=-Math.PI/2;scene.add(ground);
+const grid=new THREE.GridHelper(400,100,0x6d8f4c,0x6d8f4c);grid.position.y=.01;scene.add(grid);
+const inst=new THREE.InstancedMesh(new THREE.BoxGeometry(.98,.98,.98),mat(0xffffff),20000);inst.frustumCulled=false;scene.add(inst);
+// Lager: Tanks und Kisten
+for(let i=0;i<20;i++){const c=new THREE.Mesh(new THREE.CylinderGeometry(.3,.3,1,10),mat(i<5?0x2f7fc1:0xb8c4c8));c.position.set(-4+(i%10)*.9,.5,i<10?-4.6:-3.8);scene.add(c)}
+function label(t){const c=document.createElement("canvas");c.width=128;c.height=32;const g=c.getContext("2d");g.font="bold 24px sans-serif";g.textAlign="center";g.lineWidth=4;g.strokeText(t,64,24);g.fillStyle="#fff";g.fillText(t,64,24);const s=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(c)}));s.scale.set(2,.5,1);s.position.y=2.1;return s}
+function build3d(){
+  meshes.forEach(m=>scene.remove(m));
+  meshes=S.agents.map((a,i)=>{const g=new THREE.Group(),col=new THREE.Color().setHSL(i/30,.65,.5);
+    const b=new THREE.Mesh(new THREE.BoxGeometry(.6,1,.4),mat(col));b.position.y=.7;
+    const h=new THREE.Mesh(new THREE.BoxGeometry(.45,.45,.45),mat(0xf1d3b0));h.position.y=1.45;
+    g.add(b,h,label(a.n));scene.add(g);return g});
+  $("sel").innerHTML='<option value="-1">Übersicht</option>'+S.agents.map((a,i)=>`<option value="${i}">${a.n}</option>`).join("");
+  dirty=true;
+}
+function drawBlocks(){
+  const m=new THREE.Matrix4(),c=new THREE.Color();let i=0;
+  for(const k in S.blocks){const[x,y,z]=k.split(",").map(Number);m.setPosition(x,y+.5,z);inst.setMatrixAt(i,m);inst.setColorAt(i,c.set(S.blocks[k]==2?0xb5523b:0xd9c9a3));i++}
+  inst.count=i;inst.instanceMatrix.needsUpdate=true;if(inst.instanceColor)inst.instanceColor.needsUpdate=true;dirty=false;
+}
+const solid=(x,y,z)=>S.blocks[[R(x),y,R(z)]];
+function floorAt(x,z,y){for(let h=Math.floor(y+1.01)-1;h>=0;h--)if(solid(x,h,z))return h+1;return 0}
+function move(a,dx,dz){
+  const nx=a.x+dx,nz=a.z+dz,f=floorAt(nx,nz,a.y);
+  if(Math.abs(nx)>190||Math.abs(nz)>190)return false;
+  if(solid(nx,Math.floor(f+.01),nz)||solid(nx,Math.floor(f+1.01),nz))return false;
+  if(f>a.y+.05){if(a.vy==0)a.vy=7;return true}
+  a.x=nx;a.z=nz;return true;
+}
+const dist=(a,x,z)=>Math.hypot(a.x-x,a.z-z);
+const near=(a,d)=>S.agents.filter(b=>b!=a&&b.alive&&dist(a,b.x,b.z)<=d);
+const room=a=>20-Math.ceil(a.wasser)-a.essen-a.material;
+const log=t=>{S.log.unshift(`[${clock()}] ${t}`);S.log.length=Math.min(S.log.length,60)};
+const clock=()=>`Tag ${1+Math.floor(S.t/86400)} ${new Date(S.t%86400*1000).toISOString().slice(11,19)}`;
+
+// Gibt true zurück, wenn die Aktion fertig ist
+function act(a,c,dt){
+  const fail=m=>{a.res.push(c.typ+": "+m);return true},ok=()=>fail("ok");
+  const it=c.was,n=Math.max(0,Math.floor(+c.menge||0)),atHome=dist(a,0,0)<=7;
+  switch(c.typ){
+  case"umschauen":{const rad=Math.min(30,Math.max(1,+c.radius||12)),col={};
+    Object.keys(S.blocks).map(k=>k.split(",").map(Number)).filter(p=>dist(a,p[0],p[2])<=rad).sort((p,q)=>dist(a,p[0],p[2])-dist(a,q[0],q[2])||p[1]-q[1]).forEach(([x,y,z])=>(col[x+","+z]||=[]).push(y));
+    const e=Object.entries(col);
+    a.res.push("umschauen: "+JSON.stringify({radius:rad,deine_position:[R(a.x),R(a.y),R(a.z)],kis:near(a,rad).map(b=>({name:b.n,pos:[R(b.x),R(b.y),R(b.z)],abstand:R(dist(a,b.x,b.z))})),bloecke_als_xz_zu_y:Object.fromEntries(e.slice(0,150)),weitere_saeulen:Math.max(0,e.length-150)}));return true}
+  case"gehen":{const d=dist(a,+c.x,+c.z);if(!isFinite(d))return fail("x/z fehlt");if(d<.3)return ok();
+    c.time=(c.time||0)+dt;if(c.time>90)return fail("nicht erreichbar");
+    const ang=Math.atan2(c.x-a.x,c.z-a.z),st=Math.min(d,3*dt);
+    for(const o of[0,.8,-.8,1.6,-1.6]){if(move(a,Math.sin(ang+o)*st,Math.cos(ang+o)*st)){a.yaw=ang+o;break}}return false}
+  case"springen":if(a.vy==0)a.vy=7;return ok();
+  case"warten":c.time=(c.time||0)+dt;return c.time>=Math.min(+c.sekunden||10,600);
+  case"trinken":{const l=+c.liter||.2;if(a.wasser<l-1e-9)return fail("zu wenig Wasser im Gepäck");a.wasser=+(a.wasser-l).toFixed(2);if(l>=.2)a.drink=S.t;return ok()}
+  case"essen":if(a.essen<1)return fail("kein Essen im Gepäck");a.essen--;a.eat=S.t;return ok();
+  case"kaufen":{if(!atHome)return fail("nur am Lager");if(!PRICE[it]||!n)return fail("was/menge falsch");if(n>room(a))return fail("Gepäck voll");
+    const p=n*PRICE[it];if(c.zahler=="ich")a.konto-=p;else{if(S.kasse<p)return fail("Kasse leer");S.kasse-=p}a[it]+=n;return ok()}
+  case"nehmen":case"lagern":{if(!atHome)return fail("nur am Lager");if((it!="wasser"&&it!="essen")||!n)return fail("nur wasser/essen");
+    const take=c.typ=="nehmen";if(take?(S[it]<n||n>room(a)):(a[it]<n||(it=="wasser"&&S.wasser+n>4000)))return fail("nicht möglich");
+    const d=take?n:-n;S[it]-=d;a[it]+=d;return ok()}
+  case"geben":{const b=near(a,3).find(b=>b.n==c.an);if(!b)return fail("Empfänger nicht in 3 Blöcken");
+    if(it=="geld"){if(n>Math.max(0,a.konto))return fail("zu wenig Geld");a.konto-=n;b.konto+=n}
+    else{if(!PRICE[it]||a[it]<n||room(b)<n)return fail("nicht möglich");a[it]-=n;b[it]+=n}
+    b.inbox.push(`${a.n} gab dir ${n} ${it}`);return ok()}
+  case"ueberweisen":{const b=S.agents.find(b=>b.n==c.an&&b.alive);if(!b||!n||S.kasse<n)return fail("nicht möglich");S.kasse-=n;b.konto+=n;log(`${a.n}: ${n}€ aus Kasse an ${b.n}`);return ok()}
+  case"bauen":case"abbauen":{c.time=(c.time||0)+dt;if(c.time<.5)return false;c.time=0;
+    if(!c.list){const p=c.von||[c.x,c.y,c.z],q=c.bis||p;c.list=[];for(let y=Math.min(p[1],q[1]);y<=Math.max(p[1],q[1]);y++)for(let x=Math.min(p[0],q[0]);x<=Math.max(p[0],q[0]);x++)for(let z=Math.min(p[2],q[2]);z<=Math.max(p[2],q[2]);z++)if(c.list.length<40)c.list.push([R(x),R(y),R(z)])}
+    const b=c.list.shift();if(!b)return ok();const[x,y,z]=b,k=""+b;
+    if(dist(a,x,z)>6||y<0||y>30)return fail(`${k} außer Reichweite (6)`);
+    if(c.typ=="bauen"){if(a.material<1)return fail("kein Material");if(S.blocks[k]||S.agents.some(o=>o.alive&&R(o.x)==x&&R(o.z)==z&&y>=Math.floor(o.y)&&y<o.y+1.7))a.res.push(k+" belegt");else{S.blocks[k]=1;a.material--}}
+    else if(S.blocks[k]){if(room(a)<1)return fail("Gepäck voll");delete S.blocks[k];a.material++}
+    dirty=true;return false}
+  case"foto":{if(!$("img").checked)return fail("Kamera ist ausgeschaltet");if(S.t-a.photoAt<300||Date.now()-(a.photoReal||0)<60000)return fail("Kamera lädt noch (max. alle 5 Min.)");a.photoAt=S.t;a.photoReal=Date.now();a.photo=snapshot(a);return ok()}
+  }
+  return fail("unbekannte Aktion");
+}
+function snapshot(a){
+  if(dirty)drawBlocks();const i=S.agents.indexOf(a),w=ren.domElement;
+  meshes[i].visible=false;eye.position.set(a.x,a.y+1.5,a.z);eye.lookAt(a.x+Math.sin(a.yaw),a.y+1.4,a.z+Math.cos(a.yaw));
+  eye.aspect=w.width/w.height;eye.updateProjectionMatrix();ren.render(scene,eye);meshes[i].visible=true;
+  const c=document.createElement("canvas");c.width=384;c.height=R(384/eye.aspect);c.getContext("2d").drawImage(w,0,0,c.width,c.height);
+  return c.toDataURL("image/jpeg",.6);
+}
+const SYS=`You are a person in a 3D block world with 29 others. Goal: build a town together and talk to people. Food and water are handled automatically.
+Camp is at x=0,z=0. material costs 15 at camp, 1 material = 1 block, max 20 carried. Blocks float, y=0 is on the ground. Others hear you within 12 blocks. Reply in English.
+Reply ONLY with JSON: {"thought":"short","remember":"optional","say":"optional","actions":[max 4]}
+Actions: {"typ":"gehen","x":0,"z":0} (walk) {"typ":"kaufen","was":"material","menge":10,"zahler":"kasse"} (buy, only at camp) {"typ":"bauen","von":[x,y,z],"bis":[x,y,z]} (build, within 6) {"typ":"abbauen","von":[x,y,z],"bis":[x,y,z]} (remove) {"typ":"geben","an":"Name","was":"material","menge":1} (give) {"typ":"umschauen","radius":8} (look) {"typ":"warten","sekunden":10} (wait)`;
+// Überleben ohne KI: spart fast alle Anfragen
+function auto(a){
+  if(a.q[0]?.auto)return;
+  const go=c=>a.q.unshift({...c,auto:1});
+  for(const[was,last,max]of[["wasser","drink",H],["essen","eat",5*H]]){
+    if(S.t-a[last]<max*.6)continue;
+    const need=was=="wasser"?.2:1;
+    if(a[was]>=need-1e-9)return go(was=="wasser"?{typ:"trinken",liter:.2}:{typ:"essen"});
+    if(dist(a,0,0)>6)return go({typ:"gehen",x:0,z:0});
+    const n=Math.min(was=="wasser"?2:3,room(a));
+    if(n<1){a.material=Math.max(0,a.material-3);return}
+    return go(S[was]>=n?{typ:"nehmen",was,menge:n}:{typ:"kaufen",was,menge:n,zahler:"kasse"});
+  }
+}
+async function think(a){
+  busy++;a.last=Date.now();a.pending=true;const state=S;
+  const obs={zeit:clock(),du:{name:a.n,pos:[R(a.x),R(a.y),R(a.z)],min_bis_verdursten:R((H-(S.t-a.drink))/60),min_bis_verhungern:R((5*H-(S.t-a.eat))/60),konto:a.konto,gepaeck:{wasser:a.wasser,essen:a.essen,material:a.material}},
+    lager:{kasse:S.kasse,wasser:S.wasser,essen:S.essen},lebende:S.agents.filter(b=>b.alive).length,tote:S.dead,
+    in_der_naehe:near(a,20).map(b=>[b.n,R(b.x),R(b.z)]),
+    gehoert:a.inbox.splice(0),ergebnisse:a.res.splice(0).slice(-10),gedaechtnis:a.mem};
+  obs.gehoert=obs.gehoert.slice(-4);obs.ergebnisse=obs.ergebnisse.slice(-3).map(r=>r.slice(0,600));obs.gedaechtnis=a.mem.slice(-5);obs.tote=S.dead.length;obs.in_der_naehe=obs.in_der_naehe.slice(0,6);
+  try{
+    const r=await fetch($("url").value,{method:"POST",headers:{"Content-Type":"application/json"},signal:AbortSignal.timeout(300000),
+      body:JSON.stringify({messages:[{role:"system",content:SYS},{role:"user",content:`Your name is ${a.n}. `+JSON.stringify(obs)}],max_tokens:220,temperature:.8,response_format:{type:"json_object"},chat_template_kwargs:{enable_thinking:false}})});
+    if(!r.ok)throw Error("HTTP "+r.status);
+    const txt=(await r.json()).choices[0].message.content;
+    let j;try{j=JSON.parse(txt.slice(txt.indexOf("{"),txt.lastIndexOf("}")+1))}catch{busy--;a.pending=false;return}
+    errors=0;lastError="";
+    if(state==S&&a.alive){a.thought=String(j.thought||"");a.q=(Array.isArray(j.actions)?j.actions:[]).filter(c=>c&&c.typ).slice(0,4);
+      if(j.remember){a.mem.push(String(j.remember).slice(0,200));a.mem=a.mem.slice(-20)}
+      if(j.say){const m=`${a.n}: ${String(j.say).slice(0,250)}`;const h=near(a,12);h.forEach(b=>b.inbox=[...b.inbox,m].slice(-12));S.chat.push({z:clock(),n:a.n,t:String(j.say).slice(0,250),h:h.map(b=>b.n)});S.chat=S.chat.slice(-300)}}
+  }catch(e){lastError=e.message;if(++errors>=4.9){setRun(false);alert("Pausiert, damit niemand wegen API-Fehlern stirbt: "+lastError)}}
+  busy--;a.pending=false;
+}
+function step(dt){
+  S.t+=dt;
+  for(const a of S.agents){if(!a.alive)continue;
+    auto(a);
+    if(a.q.length&&act(a,a.q[0],dt))a.q.shift();
+    a.vy-=20*dt;a.y+=a.vy*dt;const f=floorAt(a.x,a.z,Math.max(a.y,a.y-a.vy*dt));if(a.y<=f){a.y=f;a.vy=0}
+    const why=S.t-a.drink>H?"verdurstet":S.t-a.eat>5*H?"verhungert":a.konto<-3000?"überschuldet":null;
+    if(why){a.alive=false;a.q=[];S.dead.push(`${a.n} (${why}, ${clock()})`);log(`† ${a.n} ist ${why}`)}
+  }
+}
+const setRun=v=>{running=v;$("run").textContent=v?"Pause":"Start"};
+$("run").onclick=()=>{errors=0;setRun(!running)};
+$("save").onclick=()=>{setRun(false);const l=document.createElement("a");l.href=URL.createObjectURL(new Blob([JSON.stringify(S,(k,v)=>k=="photo"||k=="pending"?undefined:v)]));l.download="ki-stadt-stand.json";l.click()};
+$("load").onclick=()=>$("file").click();
+$("file").onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const s=JSON.parse(await f.text());if(!s.agents||!s.blocks)throw 0;setRun(false);s.chat||=[];S=s;chatSeen=null;build3d()}catch{alert("Das ist kein gültiger Spielstand.")}e.target.value=""};
+// Unsichtbarer Zuschauer
+const keys={},look={yaw:Math.PI,pitch:-.4};let drag;cam.position.set(0,14,28);
+onkeydown=e=>{if(e.target.tagName!="INPUT")keys[e.code]=1};onkeyup=e=>keys[e.code]=0;
+document.querySelectorAll("#pad button").forEach(b=>{b.onpointerdown=()=>keys[b.dataset.k]=1;b.onpointerup=b.onpointerleave=b.onpointercancel=()=>keys[b.dataset.k]=0});
+const el=ren.domElement;el.onpointerdown=e=>{drag=[e.clientX,e.clientY];el.setPointerCapture(e.pointerId)};el.onpointerup=()=>drag=null;
+el.onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag[0],dy=e.clientY-drag[1];drag=[e.clientX,e.clientY];
+  if($("mode").value=="map"){const k=cam.position.y/600;cam.position.x-=dx*k;cam.position.z-=dy*k}else{look.yaw-=dx*.005;look.pitch=Math.max(-1.5,Math.min(1.5,look.pitch-dy*.005))}};
+el.onwheel=e=>{cam.position.y=Math.max(2,Math.min(250,cam.position.y+e.deltaY*.05))};
+$("mode").onchange=()=>{if($("mode").value=="map")cam.position.set(0,90,0)};
+function viewer(dt){
+  const m=$("mode").value,sp=dt*(keys.ShiftLeft?30:12),f=(keys.KeyW?1:0)-(keys.KeyS?1:0),r=(keys.KeyD?1:0)-(keys.KeyA?1:0),u=(keys.Space?1:0)-(keys.KeyQ?1:0);
+  if(m=="map"){cam.position.x+=r*sp*3;cam.position.z-=f*sp*3;cam.position.y=Math.max(20,cam.position.y-u*sp*3);cam.rotation.set(-Math.PI/2,0,0);return}
+  const s=Math.sin(look.yaw),c=Math.cos(look.yaw);cam.position.x+=(s*f-c*r)*sp;cam.position.z+=(c*f+s*r)*sp;
+  if(m=="walk")cam.position.y=floorAt(cam.position.x,cam.position.z,cam.position.y-1.6)+1.6;else cam.position.y=Math.max(.5,cam.position.y+u*sp);
+  cam.rotation.set(look.pitch,look.yaw+Math.PI,0,"YXZ");
+}
+let prev=performance.now(),ui=0,chatSeen=null,nextCall=0;
+$("chatBtn").onclick=()=>$("chat").hidden=!$("chat").hidden;
+function drawChat(){
+  const last=S.chat[S.chat.length-1];if(last===chatSeen&&$("chat").childElementCount)return;chatSeen=last;
+  const box=$("chat"),end=box.scrollHeight-box.scrollTop-box.clientHeight<30;
+  box.replaceChildren(...S.chat.map(m=>{const d=document.createElement("div"),n=document.createElement("b"),i=document.createElement("small");
+    n.textContent=m.n;n.style.color=`hsl(${NAMES.indexOf(m.n)*12},75%,70%)`;i.textContent=m.h.length?` (gehört von ${m.h.join(", ")})`:" (niemand in der Nähe)";
+    d.append(n,": "+m.t,document.createElement("br"),m.z,i);return d}));
+  if(!box.childElementCount)box.textContent="Noch hat niemand etwas gesagt.";
+  if(end)box.scrollTop=box.scrollHeight;
+}
+function loop(now){
+  requestAnimationFrame(loop);const dt=Math.min(.1,(now-prev)/1000);prev=now;
+  if(running){let rest=dt*+$("speed").value;while(rest>0){step(Math.min(.1,rest));rest-=.1}
+    const gap=Math.max(5,+$("gap").value)*1000;
+    if(busy<1&&Date.now()>=nextCall){const a=S.agents.filter(a=>a.alive&&!a.pending&&!a.q.length&&Date.now()-a.last>gap).sort((a,b)=>a.last-b.last)[0];if(a){nextCall=Date.now()+500;think(a)}}}
+  S.agents.forEach((a,i)=>{const g=meshes[i];g.visible=a.alive;g.position.set(a.x,a.y,a.z);g.rotation.y=a.yaw});
+  if(dirty)drawBlocks();viewer(dt);ren.render(scene,cam);
+  if(now-ui>500){ui=now;drawChat();const n=S.agents.filter(a=>a.alive).length,a=S.agents[$("sel").value];
+    $("stat").textContent=`${clock()} | ${n}/30 leben | ${S.kasse}€ | ${R(S.wasser)} l | ${S.essen} Essen`;
+    $("info").textContent=(lastError?`Letzter API-Fehler: ${lastError}\n`:"")+(a?`${a.n}${a.alive?"":" †"}\nTrinken in ${R((H-S.t+a.drink)/60)} min, Essen in ${R((5*H-S.t+a.eat)/60)} min\nKonto ${a.konto}€, Wasser ${a.wasser}, Essen ${a.essen}, Material ${a.material}\nDenkt: ${a.thought}\nGedächtnis:\n${a.mem.join("\n")}`:S.log.join("\n")||"Noch still. start.sh laufen lassen und Start drücken.")}
+}
+S=fresh();build3d();requestAnimationFrame(loop);
+</script></body></html>
